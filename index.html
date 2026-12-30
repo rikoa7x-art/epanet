@@ -2074,7 +2074,8 @@ function MapView({
   nodes, pipes, pumps, drawMode, selectedNodeId, selectedPipeId, selectedPumpId,
   pipeStartNodeId, pipeWaypoints, onMapClick, onNodeClick, onNodeDrag, onPipeClick,
   onPumpClick, onMouseMove, mapCenter, mapZoom, hideJunctions, manualPathPoints,
-  zoomToFitTrigger, showAnalysisLabels = false, showNodePressures, showPipeFlows, showPipeInfoLabels = true
+  zoomToFitTrigger, showAnalysisLabels = false, showNodePressures, showPipeFlows, showPipeInfoLabels = true,
+  lockNodes = false, layoutKey = ""
 }) {
   const dispPressures = showNodePressures !== undefined ? showNodePressures : showAnalysisLabels;
   const dispFlows = showPipeFlows !== undefined ? showPipeFlows : showAnalysisLabels;
@@ -2095,10 +2096,17 @@ function MapView({
   const selNodeLatest = G.useRef(selectedNodeId);
   const startNodeLatest = G.useRef(pipeStartNodeId);
   const dispPressLatest = G.useRef(dispPressures);
+  const lockNodesRef = G.useRef(lockNodes);
+  const drawModeRef = G.useRef(drawMode);
+  const multiTouchOrZoomRef = G.useRef(false);
+  const gestureCooldownRef = G.useRef(null);
+  const activeDragRef = G.useRef(null);
   nodesLatest.current = nodes;
   selNodeLatest.current = selectedNodeId;
   startNodeLatest.current = pipeStartNodeId;
   dispPressLatest.current = dispPressures;
+  lockNodesRef.current = lockNodes;
+  drawModeRef.current = drawMode;
 
   const cbMapClick = G.useRef(onMapClick);
   const cbNodeClick = G.useRef(onNodeClick);
@@ -2142,7 +2150,61 @@ function MapView({
     de.control.scale({ metric: true, imperial: false }).addTo(map);
     map.on("click", e => cbMapClick.current(e.latlng.lat, e.latlng.lng));
     map.on("mousemove", e => cbMouseMove.current?.(e.latlng.lat, e.latlng.lng));
+
+    const containerEl = containerRef.current;
+    const cancelActiveDrag = () => {
+      const active = activeDragRef.current;
+      if (active) {
+        active.cancelled = true;
+        active.marker.setLatLng(active.origLatLng);
+        active.marker.dragging?.disable();
+      }
+    };
+    const armGestureCooldown = (ms = 350) => {
+      multiTouchOrZoomRef.current = true;
+      if (gestureCooldownRef.current) clearTimeout(gestureCooldownRef.current);
+      gestureCooldownRef.current = setTimeout(() => {
+        multiTouchOrZoomRef.current = false;
+        gestureCooldownRef.current = null;
+        const allow = (drawModeRef.current === "select" || drawModeRef.current === "move_network") && !lockNodesRef.current;
+        nodeMarkersRef.current.forEach(m => {
+          if (allow) m.dragging?.enable();
+          else m.dragging?.disable();
+        });
+      }, ms);
+    };
+    const onTouchStartOrMove = e => {
+      if (e.touches && e.touches.length > 1) {
+        if (gestureCooldownRef.current) {
+          clearTimeout(gestureCooldownRef.current);
+          gestureCooldownRef.current = null;
+        }
+        multiTouchOrZoomRef.current = true;
+        cancelActiveDrag();
+        nodeMarkersRef.current.forEach(m => m.dragging?.disable());
+      }
+    };
+    const onTouchEndOrCancel = e => {
+      if (multiTouchOrZoomRef.current && (!e.touches || e.touches.length === 0)) {
+        armGestureCooldown(350);
+      }
+    };
+    containerEl.addEventListener("touchstart", onTouchStartOrMove, { capture: true, passive: true });
+    containerEl.addEventListener("touchmove", onTouchStartOrMove, { capture: true, passive: true });
+    containerEl.addEventListener("touchend", onTouchEndOrCancel, { capture: true, passive: true });
+    containerEl.addEventListener("touchcancel", onTouchEndOrCancel, { capture: true, passive: true });
+
+    map.on("zoomstart", () => {
+      if (gestureCooldownRef.current) {
+        clearTimeout(gestureCooldownRef.current);
+        gestureCooldownRef.current = null;
+      }
+      multiTouchOrZoomRef.current = true;
+      cancelActiveDrag();
+      nodeMarkersRef.current.forEach(m => m.dragging?.disable());
+    });
     map.on("zoomend", () => {
+      armGestureCooldown(350);
       const z = map.getZoom();
       if (zoomRef.current !== z) {
         zoomRef.current = z;
@@ -2156,10 +2218,22 @@ function MapView({
     });
     mapRef.current = map;
     return () => {
+      if (gestureCooldownRef.current) clearTimeout(gestureCooldownRef.current);
+      containerEl.removeEventListener("touchstart", onTouchStartOrMove, { capture: true });
+      containerEl.removeEventListener("touchmove", onTouchStartOrMove, { capture: true });
+      containerEl.removeEventListener("touchend", onTouchEndOrCancel, { capture: true });
+      containerEl.removeEventListener("touchcancel", onTouchEndOrCancel, { capture: true });
       map.remove();
       mapRef.current = null;
     };
   }, []);
+
+  G.useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const t = setTimeout(() => map.invalidateSize(), 50);
+    return () => clearTimeout(t);
+  }, [layoutKey]);
 
   G.useEffect(() => {
     const map = mapRef.current;
@@ -2213,7 +2287,29 @@ function MapView({
           de.DomEvent.stopPropagation(e);
           cbNodeClick.current(id);
         });
+        marker.on("dragstart", () => {
+          const nd = nodesLatest.current.find(x => x.id === id);
+          const origLatLng = nd ? de.latLng(nd.lat, nd.lng) : marker.getLatLng();
+          const blocked = multiTouchOrZoomRef.current || lockNodesRef.current || (drawModeRef.current !== "select" && drawModeRef.current !== "move_network");
+          activeDragRef.current = { marker, id, origLatLng, cancelled: blocked };
+          if (blocked) {
+            marker.setLatLng(origLatLng);
+          }
+        });
+        marker.on("drag", () => {
+          const active = activeDragRef.current;
+          if (active && active.id === id && (active.cancelled || multiTouchOrZoomRef.current || lockNodesRef.current)) {
+            active.cancelled = true;
+            marker.setLatLng(active.origLatLng);
+          }
+        });
         marker.on("dragend", () => {
+          const active = activeDragRef.current;
+          activeDragRef.current = null;
+          if (active && active.id === id && (active.cancelled || multiTouchOrZoomRef.current || lockNodesRef.current)) {
+            marker.setLatLng(active.origLatLng);
+            return;
+          }
           const pos = marker.getLatLng();
           cbNodeDrag.current(id, pos.lat, pos.lng);
         });
@@ -2226,11 +2322,12 @@ function MapView({
   }, [nodes, selectedNodeId, pipeStartNodeId, hideJunctions, dispPressures]);
 
   G.useEffect(() => {
+    const allow = (drawMode === "select" || drawMode === "move_network") && !lockNodes && !multiTouchOrZoomRef.current;
     nodeMarkersRef.current.forEach(marker => {
-      if (drawMode === "select" || drawMode === "move_network") marker.dragging?.enable();
+      if (allow) marker.dragging?.enable();
       else marker.dragging?.disable();
     });
-  }, [drawMode, nodes]);
+  }, [drawMode, nodes, lockNodes]);
 
   G.useEffect(() => {
     const map = mapRef.current;
@@ -2479,7 +2576,7 @@ function Toolbar({
   onSelectAccessoryType, onUndo, onRedo, canUndo, canRedo, onZoomToFit, onShowShortcuts,
   onPrintResults, showPipeFlows = false, onTogglePipeFlows, showNodePressures = true,
   onToggleNodePressures, hasAnalysisResults = false, showPipeInfoLabels = true, onTogglePipeInfoLabels,
-  demandMultiplier = 1.0, onChangeDemandMultiplier
+  demandMultiplier = 1.0, onChangeDemandMultiplier, lockNodes = false, onToggleLockNodes
 }) {
   const [accOpen, setAccOpen] = G.useState(false);
   const [peakOpen, setPeakOpen] = G.useState(false);
@@ -2600,6 +2697,17 @@ function Toolbar({
             children: [
               c.jsx("span", { className: "text-base", children: hideJunctions ? "👁️‍🗨️" : "👁️" }),
               c.jsx("span", { className: "hidden xl:inline", children: hideJunctions ? "Tampilkan" : "Sembunyikan" })
+            ]
+          }),
+          c.jsxs("button", {
+            onClick: onToggleLockNodes,
+            className: `flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium transition-all ${
+              lockNodes ? "bg-amber-500 text-white shadow-md shadow-amber-500/25 ring-2 ring-amber-300/40" : "bg-gray-50/80 text-gray-700 hover:bg-gray-100 hover:shadow-sm"
+            }`,
+            title: lockNodes ? "Node terkunci (klik untuk buka kunci agar bisa digeser)" : "Kunci posisi node agar tidak tergeser saat zoom/sentuh di tablet",
+            children: [
+              c.jsx("span", { className: "text-base", children: lockNodes ? "🔒" : "🔓" }),
+              c.jsx("span", { className: "hidden xl:inline", children: lockNodes ? "Terkunci" : "Kunci Node" })
             ]
           })
         ]
@@ -4772,6 +4880,9 @@ function App() {
   const [demandMultiplier, setDemandMultiplier] = G.useState(initialData?.demandMultiplier ?? 1.0);
 
   const [drawMode, setDrawModeState] = G.useState("select");
+  const [lockNodes, setLockNodes] = G.useState(() => {
+    try { return localStorage.getItem("epanet_lock_nodes") === "1"; } catch { return false; }
+  });
   const [selectedNodeId, setSelectedNodeId] = G.useState(null);
   const [selectedPipeId, setSelectedPipeId] = G.useState(null);
   const [selectedPumpId, setSelectedPumpId] = G.useState(null);
@@ -4797,6 +4908,7 @@ function App() {
   const [confirmMeta, setConfirmMeta] = G.useState({ title: "", message: "", confirmLabel: "" });
   const confirmActionRef = G.useRef(null);
   const [shortcutsOpen, setShortcutsOpen] = G.useState(false);
+  const [fullMapMode, setFullMapMode] = G.useState(false);
 
   // View toggles
   const [panelVisible, setPanelVisible] = G.useState(true);
@@ -5366,6 +5478,15 @@ function App() {
     }
   }, [pendingAccTarget, commitSnapshot, showToast]);
 
+  const handleToggleLockNodes = G.useCallback(() => {
+    setLockNodes(prev => {
+      const next = !prev;
+      try { localStorage.setItem("epanet_lock_nodes", next ? "1" : "0"); } catch {}
+      showToast(next ? "🔒 Posisi node dikunci — aman untuk zoom & geser peta di tablet" : "🔓 Kunci node dibuka — node bisa digeser kembali");
+      return next;
+    });
+  }, [showToast]);
+
   const handleNodeDrag = G.useCallback(async (nodeId, newLat, newLng) => {
     if (drawMode === "move_network") {
       const origin = nodesRef.current.find(n => n.id === nodeId);
@@ -5783,7 +5904,7 @@ function App() {
     className: "h-screen flex flex-col bg-gray-100 overflow-hidden",
     children: [
       // Header
-      c.jsxs("div", {
+      !fullMapMode && c.jsxs("div", {
         className: "glass-header px-4 py-2.5 flex items-center justify-between shadow-lg z-10",
         children: [
           c.jsxs("div", {
@@ -5824,6 +5945,12 @@ function App() {
                 onClick: () => setPanelVisible(!panelVisible),
                 className: "text-white/90 hover:text-white text-xs px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 transition-all backdrop-blur-sm border border-white/10",
                 children: panelVisible ? "◀ Sembunyikan Panel" : "▶ Tampilkan Panel"
+              }),
+              c.jsx("button", {
+                onClick: () => setFullMapMode(true),
+                className: "text-white/90 hover:text-white text-xs px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 transition-all backdrop-blur-sm border border-white/10",
+                title: "Sembunyikan semua panel & toolbar (mode Full Map)",
+                children: "🖥️ Full Map"
               })
             ]
           })
@@ -5831,7 +5958,7 @@ function App() {
       }),
 
       // Top Toolbar
-      c.jsx(Toolbar, {
+      !fullMapMode && c.jsx(Toolbar, {
         drawMode,
         onSetDrawMode: setDrawMode,
         onRunAnalysis: handleRunAnalysis,
@@ -5860,7 +5987,9 @@ function App() {
         showPipeInfoLabels,
         onTogglePipeInfoLabels: () => setShowPipeInfoLabels(v => !v),
         demandMultiplier,
-        onChangeDemandMultiplier: handleChangeDemandMultiplier
+        onChangeDemandMultiplier: handleChangeDemandMultiplier,
+        lockNodes,
+        onToggleLockNodes: handleToggleLockNodes
       }),
 
       // Main Workspace
@@ -5893,7 +6022,16 @@ function App() {
                 zoomToFitTrigger: zoomTrigger,
                 showNodePressures,
                 showPipeFlows,
-                showPipeInfoLabels
+                showPipeInfoLabels,
+                lockNodes,
+                layoutKey: `${fullMapMode}-${panelVisible}`
+              }),
+
+              fullMapMode && c.jsx("button", {
+                onClick: () => setFullMapMode(false),
+                className: "absolute top-3 left-14 z-[1000] px-3.5 py-2 rounded-xl shadow-xl text-xs font-bold bg-gray-900/85 hover:bg-gray-900 text-white backdrop-blur-md border border-white/20 flex items-center gap-1.5 transition-all",
+                title: "Tampilkan kembali toolbar & panel",
+                children: "⤢ Tampilkan Panel"
               }),
 
               isRoutingRoad && c.jsxs("div", {
@@ -5911,7 +6049,7 @@ function App() {
               }),
 
               // Bottom-left Map Overlay Toggles & Legend
-              pipes.length > 0 && c.jsxs("div", {
+              !fullMapMode && pipes.length > 0 && c.jsxs("div", {
                 className: "absolute bottom-8 left-4 z-[1000] flex flex-col gap-2",
                 children: [
                   c.jsxs("div", {
@@ -6067,7 +6205,7 @@ function App() {
           }),
 
           // Right Inspector Panel
-          panelVisible && c.jsx(SidePanel, {
+          !fullMapMode && panelVisible && c.jsx(SidePanel, {
             selectedNode,
             selectedPipe,
             selectedPump,
@@ -6090,7 +6228,7 @@ function App() {
       }),
 
       // Status Bar
-      c.jsx(StatusBar, {
+      !fullMapMode && c.jsx(StatusBar, {
         drawMode,
         nodeCount: nodes.length,
         pipeCount: pipes.length,
