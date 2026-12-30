@@ -6029,7 +6029,25 @@ function App() {
 
               fullMapMode && c.jsx("button", {
                 onClick: () => setFullMapMode(false),
-                className: "absolute top-3 left-14 z-[1000] px-3.5 py-2 rounded-xl shadow-xl text-xs font-bold bg-gray-900/85 hover:bg-gray-900 text-white backdrop-blur-md border border-white/20 flex items-center gap-1.5 transition-all",
+                style: {
+                  position: "absolute",
+                  top: "12px",
+                  left: "56px",
+                  zIndex: 1100,
+                  padding: "8px 14px",
+                  borderRadius: "12px",
+                  background: "rgba(17, 24, 39, 0.9)",
+                  color: "#ffffff",
+                  fontSize: "12px",
+                  fontWeight: 700,
+                  border: "1px solid rgba(255, 255, 255, 0.25)",
+                  boxShadow: "0 10px 25px rgba(0, 0, 0, 0.3)",
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  backdropFilter: "blur(8px)"
+                },
                 title: "Tampilkan kembali toolbar & panel",
                 children: "⤢ Tampilkan Panel"
               }),
